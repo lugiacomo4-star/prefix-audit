@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# agent-tax — what do your subagents cost on every single API call?
+#
+# Claude Code puts the name, description and tool list of every agent it can
+# delegate to into the system prompt. You pay for that catalogue on every call,
+# whether you delegate or not. This script measures the price per agent on your
+# machine, with your build.
+#
+# Usage:  ./agent-tax            # 0, 1, 10, 50 agents, short descriptions
+#         ./agent-tax --long     # same, with descriptions 3x longer
+set -euo pipefail
+
+command -v claude >/dev/null || { echo "claude not found in PATH" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+MULT=1
+[ "${1:-}" = "--long" ] && MULT=3
+
+WORK="$(mktemp -d -t agent-tax.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/empty"
+
+echo "claude $(claude --version)" >&2
+echo "measuring (4 calls, each one real API call with the prompt 'ok')..." >&2
+echo >&2
+
+for N in 0 1 10 50; do
+  python3 - "$N" "$MULT" "$WORK/agents_$N.json" <<'PY'
+import json, sys
+n, mult, out = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+desc = ("Use this agent to review a pull request for style issues "
+        "and leftover debug statements. " * mult).strip()
+json.dump({f"helper-{i:02d}": {"description": desc,
+                               "prompt": "You review diffs.",
+                               "tools": ["Read", "Grep", "Glob"]}
+           for i in range(n)}, open(out, "w"))
+PY
+
+  ( cd "$WORK/empty" && claude -p "ok" \
+      --output-format stream-json --verbose \
+      --restricted --strict-mcp-config \
+      --agents "$WORK/agents_$N.json" < /dev/null > "$WORK/raw_$N.json" )
+done
+
+python3 - "$WORK" "$MULT" <<'PY'
+import json, sys, os
+work, mult = sys.argv[1], int(sys.argv[2])
+
+def prefix(path):
+    for line in open(path):
+        line = line.strip()
+        if not line:
+            continue
+        ev = json.loads(line)
+        if ev.get("type") == "result":
+            u = ev.get("usage") or {}
+            return ((u.get("input_tokens") or 0)
+                    + (u.get("cache_creation_input_tokens") or 0)
+                    + (u.get("cache_read_input_tokens") or 0))
+    raise SystemExit("no result event in " + path)
+
+base = prefix(os.path.join(work, "raw_0.json"))
+print()
+print(f"  description length: {'3x (long)' if mult == 3 else '1x (short)'}")
+print()
+print(f"  {'custom agents':>14}  {'prefix tokens':>14}  {'added':>8}  {'per agent':>10}")
+for n in (0, 1, 10, 50):
+    t = prefix(os.path.join(work, f"raw_{n}.json"))
+    d = t - base
+    per = f"{d/n:.1f}" if n else "-"
+    print(f"  {n:>14}  {t:>14,}  {d:>+8,}  {per:>10}")
+print()
+print("  This is per API call, not per session. A 200-call day with 50 agents")
+print("  declared pays the whole table again 200 times. Run with --long to see")
+print("  what the description itself costs.")
+print()
+PY

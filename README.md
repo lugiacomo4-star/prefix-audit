@@ -231,6 +231,76 @@ The script's own run landed at 43,702.
 Each count is one API call, plus one for the floor. The generated skills live in
 a temp directory and are deleted on exit.
 
+## Skills are looked up. Agents are not.
+
+The section above says a hundred skills cost less than ten, because only the
+catalogue line is ever sent. Subagents work the other way round. Every agent
+Claude Code can delegate to has its name, its `description` and its tool list
+written into the system prompt, on every API call, whether you delegate or not.
+`agent-tax` prices that.
+
+It passes N generated agents with `--agents`, in an empty project, with
+`--restricted --strict-mcp-config` so local settings and MCP servers stay out of
+the way, asks the same trivial question, and reads the tokens off the
+stream-json.
+
+Claude Code 2.1.330, Opus 5, Linux container, empty project, no CLAUDE.md.
+
+```
+prompt: 'ok'   (prompt tokens = input + cache_creation + cache_read)
+
+  description length: 1x (87 chars)
+
+   custom agents   prefix tokens     added   per agent
+               0          32,060        +0           -
+               1          32,111       +51        51.0
+              10          32,531      +471        47.1
+              50          34,409    +2,349        47.0
+
+  description length: 3x (263 chars)
+
+   custom agents   prefix tokens     added   per agent
+               0          32,053        +0           -
+               1          32,152       +99        99.0
+              10          33,002      +949        94.9
+              50          36,804    +4,751        95.0
+```
+
+Two readings:
+
+**It is linear, with no discount for volume.** 47 tokens per agent at ten and at
+fifty. Nothing like the skills catalogue, which stayed flat between 0 and 100.
+
+**You are paying for the description, not for the agent.** Three times the
+description text, from 87 characters to 263, took the same fifty agents from
++2,349 to +4,751 — 47 tokens each to 95. The `prompt` field, which is far longer
+than the description in both runs, does not move the number: it is only sent when
+the agent actually runs.
+
+The 0-agent row is not zero agents. This build ships seven built-in ones, and
+they are in that 32k floor too. Read the deltas between rows, not the absolute
+numbers.
+
+Per call, not per session. Fifty agents with long descriptions, over a 200-call
+day, is 950,000 input tokens spent on a list of agents you mostly did not use.
+
+### Repeat it
+
+```sh
+./agent-tax            # the 1x table above, on your build
+./agent-tax --long     # the 3x table
+```
+
+Four API calls per run, all with the prompt `ok`. The generated agent files live
+in a temp directory and are deleted on exit.
+
+Count what you already declare:
+
+```sh
+grep -h '^description:' ~/.claude/agents/*.md .claude/agents/*.md 2>/dev/null \
+  | awk '{print length($0)-13}' | sort -rn
+```
+
 ## What I'd like
 
 Run the `ok` prompt and tell me your floor, with a rough count of how many MCP
