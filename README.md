@@ -313,3 +313,57 @@ how many tools you have switched on. I measured 15 in a Linux container; I don't
 know whether that number travels.
 
 MIT.
+
+## The 47 tokens are a cache write, not a cache read
+
+`agent-tax` prices the agent catalogue but says nothing about which side of the
+cache it lands on, and that turns out to be the whole story. `cache-split` reads
+the three usage fields separately instead of summing them: `input_tokens`,
+`cache_creation_input_tokens` (written) and `cache_read_input_tokens` (read
+back).
+
+Claude Code 2.1.332, Opus 5, Linux container, empty project, no CLAUDE.md,
+warm cache, identical command each time.
+
+```
+prompt: 'ok'   -- one-shot processes
+
+   agents   input    written   read back     total
+        0       2      4,713      27,252    31,967
+        1       2      4,757      27,252    32,011
+       10       2      5,185      27,252    32,439
+       50       2      7,059      27,252    34,313
+```
+
+The read-back column does not move. 27,252 tokens, to the token, in all four
+rows and in every repeat run. The agents are not in it. All 2,346 tokens of
+fifty agents -- 46.9 each, the same 47 `agent-tax` found -- are in the written
+column, and so is a 4,713-token floor that is rewritten by every process that
+starts, even when the command before it was byte-identical.
+
+So a loop of one-shot `claude -p` calls never reuses its own agent catalogue.
+It writes it again, every call.
+
+Inside one session it does stop. Same fifty agents, one session id, `--resume`:
+
+```
+     turn   input    written   read back     total
+        1       2      7,060      27,252    34,314
+        2       4      7,110      27,252    34,366
+        3       4        119      34,362    34,485
+```
+
+At the flip the written column drops from ~7,100 to ~120 and the read-back
+column swallows the catalogue. But the turn it happens on is not fixed: across
+four separate sessions measured the same way it flipped at turn 3 three times
+and at turn 2 once. Whatever moves that boundary is not in this measurement.
+
+### Repeat it
+
+```sh
+./cache-split
+```
+
+Seven API calls, all with the prompt `ok`: four one-shot, three in one resumed
+session. The generated agent files live in a temp directory and are deleted on
+exit.

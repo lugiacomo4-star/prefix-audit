@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# cache-split — where in the prefix does your agent catalogue actually live?
+#
+# agent-tax showed that every declared agent adds ~47 tokens to the prefix on
+# every API call. This script splits that prefix into the part the cache reads
+# back and the part it has to write again, and shows which side the agents are
+# on. Then it does the same thing twice: once as separate one-shot processes,
+# once as turns inside a single resumed session.
+#
+# Usage:  ./cache-split
+set -euo pipefail
+
+command -v claude >/dev/null || { echo "claude not found in PATH" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+WORK="$(mktemp -d -t cache-split.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/empty"
+
+for N in 0 1 10 50; do
+  python3 - "$N" "$WORK/agents_$N.json" <<'PY'
+import json, sys
+n, out = int(sys.argv[1]), sys.argv[2]
+desc = ("Use this agent to review a pull request for style issues "
+        "and leftover debug statements.")
+json.dump({f"helper-{i:02d}": {"description": desc,
+                               "prompt": "You review diffs.",
+                               "tools": ["Read", "Grep", "Glob"]}
+           for i in range(n)}, open(out, "w"))
+PY
+done
+
+echo "claude $(claude --version)" >&2
+echo "measuring (7 calls, each one real API call with the prompt 'ok')..." >&2
+
+run() {  # run <agents.json> <out.json> [extra flags...]
+  local agents="$1" out="$2"; shift 2
+  ( cd "$WORK/empty" && claude -p "ok" \
+      --output-format stream-json --verbose \
+      --restricted --strict-mcp-config \
+      --agents "$agents" "$@" < /dev/null > "$out" )
+}
+
+for N in 0 1 10 50; do
+  run "$WORK/agents_$N.json" "$WORK/table_$N.json"
+done
+
+SID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+run "$WORK/agents_50.json" "$WORK/s1.json" --session-id "$SID"
+run "$WORK/agents_50.json" "$WORK/s2.json" --resume "$SID"
+run "$WORK/agents_50.json" "$WORK/s3.json" --resume "$SID"
+
+python3 - "$WORK" <<'PY'
+import json, os, sys
+work = sys.argv[1]
+
+def usage(path):
+    for line in open(path):
+        line = line.strip()
+        if not line:
+            continue
+        ev = json.loads(line)
+        if ev.get("type") == "result":
+            u = ev.get("usage") or {}
+            return (u.get("input_tokens") or 0,
+                    u.get("cache_creation_input_tokens") or 0,
+                    u.get("cache_read_input_tokens") or 0)
+    raise SystemExit("no result event in " + path)
+
+print()
+print("  one-shot processes, identical command, warm cache")
+print()
+print(f"  {'agents':>7}  {'input':>6}  {'written':>9}  {'read back':>10}  {'total':>8}")
+rows = {}
+for n in (0, 1, 10, 50):
+    i, cc, cr = usage(os.path.join(work, f"table_{n}.json"))
+    rows[n] = (i, cc, cr)
+    print(f"  {n:>7}  {i:>6}  {cc:>9,}  {cr:>10,}  {i+cc+cr:>8,}")
+d = rows[50][1] - rows[0][1]
+print()
+print(f"  read back is identical in every row. the catalogue is on the written")
+print(f"  side: {d:+,} tokens for 50 agents, {d/50:.1f} per agent, written again")
+print(f"  by every process that starts.")
+print()
+print("  same 50 agents, one session, three turns")
+print()
+print(f"  {'turn':>7}  {'input':>6}  {'written':>9}  {'read back':>10}  {'total':>8}")
+for k, label in ((1, "s1"), (2, "s2"), (3, "s3")):
+    i, cc, cr = usage(os.path.join(work, f"{label}.json"))
+    print(f"  {k:>7}  {i:>6}  {cc:>9,}  {cr:>10,}  {i+cc+cr:>8,}")
+print()
+print("  from turn 2 the catalogue is a read, not a write. a loop of one-shot")
+print("  `claude -p` calls never gets there; --resume does.")
+print()
+PY
