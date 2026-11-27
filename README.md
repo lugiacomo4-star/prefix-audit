@@ -367,3 +367,9 @@ and at turn 2 once. Whatever moves that boundary is not in this measurement.
 Seven API calls, all with the prompt `ok`: four one-shot, three in one resumed
 session. The generated agent files live in a temp directory and are deleted on
 exit.
+
+If the zero-agent row comes back with `read back 0`, that call started on a cold
+cache. The script says so and leaves that row out of the per-agent line instead
+of subtracting against it. Run it again and the row warms up. Re-checked on 27
+November 2026 from a fresh clone, cold first row: the one-shot table still gave
+46.9 tokens per agent, and the session flipped at turn 3.
