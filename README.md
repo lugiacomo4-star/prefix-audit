@@ -373,3 +373,75 @@ cache. The script says so and leaves that row out of the per-agent line instead
 of subtracting against it. Run it again and the row warms up. Re-checked on 27
 November 2026 from a fresh clone, cold first row: the one-shot table still gave
 46.9 tokens per agent, and the session flipped at turn 3.
+
+## You can delete your agents and keep paying for them
+
+`cache-split` ends inside a resumed session, at the turn where the agent
+catalogue stops being written and starts being read back. A reader asked the
+obvious next question: if you *edit* an agent, does everything after it in the
+prefix get written again — making fifty agents you never touch cheaper than five
+you keep tuning?
+
+It doesn't, and the reason is worse than the question.
+
+Claude Code 2.1.332, Opus 5, Linux container, empty project, no CLAUDE.md,
+prompt `ok`. One session, fifty agents for three turns, then the agent set is
+emptied:
+
+```
+             turn   input    written   read back     total
+   1  (50 agents)       2      7,067      27,254    34,323
+   2  (50 agents)       4      7,113      27,254    34,371
+   3  (50 agents)       4         97      34,367    34,468
+   4  (none)            2        458      34,464    34,924
+   5  (none, asked)     4         57      34,922    34,983
+
+   3  (no agents)       4        131      32,027    32,162   <- a session that never had any
+```
+
+The last row is a separate session warmed exactly the same way with no agents at
+all. The gap between it and turn 3 is 2,340 tokens — 46.8 an agent, the same
+number `agent-tax` and `cache-split` found when the agents were declared.
+
+Turn 4 declares **zero** agents and still reads back 34,464. The catalogue is
+not rewritten and it is not dropped. The session goes on renting it until it
+ends.
+
+The model's own list does move. Asked on turn 5 which subagent types it can
+delegate to, with no agents declared, it answers with the built-ins only —
+no `helper-00` anywhere. So the behaviour follows the agent set you have now,
+and the bill follows the set the session started with.
+
+Which is why the position of an edit does not matter. Same warm-up, one
+description swapped at turn 4 for a different one of exactly the same character
+count:
+
+```
+   edited agent   input    written   read back     total
+           none       4         77      34,574    34,655
+    first of 50       4         34      34,552    34,590
+     last of 50       4         55      34,425    34,484
+```
+
+If an edit rewrote the rest of the prefix, `first of 50` would show a written
+column in the thousands. It shows 34 tokens — less than editing nothing.
+
+Two things this does not settle. It does not say whether a long-lived
+interactive session behaves like `--resume`, which is the case most people
+actually run. And it does not say what the agent set at turn 4 *is* doing: the
+model's answer changed, so something reaches it, but it is not arriving as a
+rewrite of the cached prefix.
+
+### Repeat it
+
+```sh
+./agent-freeze
+```
+
+Twenty API calls across five sessions, all with the prompt `ok` except the last
+one, which asks the model to name its subagent types. The generated agent files
+live in a temp directory and are deleted on exit.
+
+If turn 3 comes back with a written column in the thousands, that session had
+not flipped to a cache read yet and turn 4 cannot be read as a frozen
+catalogue — the script says so. Run it again warm.

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# agent-freeze — what a live Claude Code session does when you change your agents
+#
+# agent-tax measured the price of declaring an agent: ~47 tokens of prefix on
+# every API call. cache-split showed that in a one-shot `claude -p` that price is
+# written again by every process, and that inside one resumed session it flips to
+# a cache read after a turn or two.
+#
+# This script asks the next question: once a session is warm, what happens when
+# you EDIT an agent, or delete all of them? It runs four sessions and prints two
+# tables.
+#
+#   Usage:  ./agent-freeze          (20 API calls, prompt 'ok' except one)
+set -euo pipefail
+
+command -v claude  >/dev/null || { echo "claude not found in PATH"  >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+WORK="$(mktemp -d -t agent-freeze.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/empty"
+
+python3 - "$WORK" <<'PY'
+import json, sys
+work = sys.argv[1]
+# two descriptions, identical character count, so an edit changes text and not size
+A = "Use this agent to review a pull request for style issues and leftover debug lines."
+B = "Call this helper when a diff needs a check for naming slips and stray print calls."
+assert len(A) == len(B)
+def build(edit_at=None):
+    return {f"helper-{i:02d}": {"description": B if i == edit_at else A,
+                                "prompt": "You review diffs.",
+                                "tools": ["Read", "Grep", "Glob"]}
+            for i in range(50)}
+json.dump(build(),   open(f"{work}/base.json",   "w"))
+json.dump(build(0),  open(f"{work}/first.json",  "w"))
+json.dump(build(49), open(f"{work}/last.json",   "w"))
+json.dump({},        open(f"{work}/none.json",   "w"))
+PY
+
+run() {  # run <agents.json> <out.json> <prompt> [flags...]
+  local agents="$1" out="$2" prompt="$3"; shift 3
+  ( cd "$WORK/empty" && claude -p "$prompt" \
+      --output-format stream-json --verbose \
+      --restricted --strict-mcp-config \
+      --agents "$agents" "$@" < /dev/null > "$out" )
+}
+
+warm() {  # warm <tag> <turns> [agents-file] -> echoes session id
+  local tag="$1" turns="$2" set="${3:-base}" sid
+  sid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  run "$WORK/$set.json" "$WORK/${tag}_t1.json" ok --session-id "$sid"
+  for t in $(seq 2 "$turns"); do
+    run "$WORK/$set.json" "$WORK/${tag}_t${t}.json" ok --resume "$sid"
+  done
+  echo "$sid"
+}
+
+echo "claude $(claude --version)" >&2
+
+echo "  session 'floor': no agents at all, three turns..." >&2
+warm floor 3 none > /dev/null
+
+echo "  session 'delete': 50 agents, three turns, then none..." >&2
+SID="$(warm delete 3)"
+run "$WORK/none.json" "$WORK/delete_t4.json" ok --resume "$SID"
+run "$WORK/none.json" "$WORK/delete_t5.json" \
+    "List the names of the subagent types you can delegate to, comma separated. Do not use any tools." \
+    --resume "$SID"
+
+for TAG in control first last; do
+  echo "  session '$TAG': 50 agents, three turns, then one description edited..." >&2
+  SID="$(warm "$TAG" 3)"
+  case "$TAG" in control) NEXT=base ;; *) NEXT="$TAG" ;; esac
+  run "$WORK/$NEXT.json" "$WORK/${TAG}_t4.json" ok --resume "$SID"
+done
+
+python3 - "$WORK" <<'PY'
+import json, os, sys
+work = sys.argv[1]
+def usage(p):
+    for line in open(p):
+        line = line.strip()
+        if not line: continue
+        ev = json.loads(line)
+        if ev.get("type") == "result":
+            u = ev.get("usage") or {}
+            return (u.get("input_tokens") or 0,
+                    u.get("cache_creation_input_tokens") or 0,
+                    u.get("cache_read_input_tokens") or 0,
+                    ev.get("result") or "")
+    raise SystemExit("no result event in " + p)
+
+print()
+print("  one session: 50 agents for three turns, then the agent set is emptied")
+print()
+print(f"  {'turn':>18}  {'input':>5}  {'written':>9}  {'read back':>10}  {'total':>8}")
+rows = {}
+for t, label in ((1,"1  (50 agents)"), (2,"2  (50 agents)"), (3,"3  (50 agents)"),
+                 (4,"4  (none)"), (5,"5  (none, asked)")):
+    i, cc, cr, res = usage(os.path.join(work, f"delete_t{t}.json"))
+    rows[t] = (i, cc, cr, res)
+    print(f"  {label:>18}  {i:>5}  {cc:>9,}  {cr:>10,}  {i+cc+cr:>8,}")
+i, cc, cr, _ = usage(os.path.join(work, "floor_t3.json"))
+print(f"  {'3  (no agents)':>18}  {i:>5}  {cc:>9,}  {cr:>10,}  {i+cc+cr:>8,}   <- a session that never had any")
+print()
+print(f"  the fifty agents are worth {rows[3][2]-cr:+,} tokens of cached prefix, and turn 4")
+print(f"  still reads them back after the agent set is emptied.")
+print()
+print("  what the model says it can delegate to on turn 5, with no agents declared:")
+print("   ", rows[5][3].strip().replace("\n", " "))
+print()
+if rows[3][1] < 1000 and rows[4][1] < 1000:
+    print(f"  the catalogue was not rewritten and was not dropped: turn 4 declares zero")
+    print(f"  agents and still reads back {rows[4][2]:,} tokens, more than turn 3's {rows[3][2]:,}.")
+else:
+    print(f"  this session had not flipped to a cache read by turn 3 (written {rows[3][1]:,}),")
+    print(f"  so turn 4 cannot be read as a frozen catalogue. run it again warm.")
+print()
+print("  three sessions: same warm-up, then one agent description edited at turn 4")
+print("  (the replacement has the same character count, only the words differ)")
+print()
+print(f"  {'edited agent':>14}  {'input':>5}  {'written':>9}  {'read back':>10}  {'total':>8}")
+for tag, label in (("control","none"), ("first","first of 50"), ("last","last of 50")):
+    i, cc, cr, _ = usage(os.path.join(work, f"{tag}_t4.json"))
+    print(f"  {label:>14}  {i:>5}  {cc:>9,}  {cr:>10,}  {i+cc+cr:>8,}")
+print()
+print("  if an edit rewrote everything after it in the prefix, 'first of 50' would")
+print("  show a written column in the thousands. compare it to 'none'.")
+print()
+PY
