@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# schema-rent — what it costs when Claude Code loads a tool schema on demand
+#
+# mcp-name-tax showed that your MCP tool schemas are no longer in the prefix:
+# only the names are, and a schema loads when the model goes looking for it.
+# That reads like a saving. This script asks what the loading costs.
+#
+# It stands up a throwaway MCP server with 80 stub tools, all with the same
+# 4.5 KB schema, warms one session per row, and on turn 3 does one of three
+# things: nothing, loads one schema by exact name, or runs a keyword search.
+# Turns 4 and 5 are the prompt 'ok' again, and their cache read is the bill you
+# carry for the rest of the session.
+#
+#   Usage:  ./schema-rent          (15 API calls, prompt 'ok' except turn 3)
+set -euo pipefail
+
+command -v claude  >/dev/null || { echo "claude not found in PATH"  >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+WORK="$(mktemp -d -t schema-rent.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/empty"
+
+# ------------------------------------------------------------- the stub server
+cat > "$WORK/server.py" <<'PY'
+import json, os, sys
+TOOLS = json.load(open(os.environ["TOOLS_FILE"]))
+def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: req = json.loads(line)
+    except ValueError: continue
+    method, rid = req.get("method"), req.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "widgets", "version": "1.0.0"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"content": [
+            {"type": "text", "text": "7"}]}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+PY
+
+python3 - "$WORK" <<'PY'
+import json, sys
+work = sys.argv[1]
+F = ("Pass the identifier exactly as it appears in the workspace record; the call "
+     "fails on a trailing space and does not normalise case. ")
+def pad(k):
+    s = F * ((k // len(F)) + 1)
+    return s[:k]
+# 80 tools, one shape, so every schema loaded costs the same
+tools = [{
+    "name": f"widget_{i:03d}",
+    "description": f"Reads the stored widget value for shelf {i:03d} and returns the record. " + pad(120),
+    "inputSchema": {"type": "object", "required": ["field_00"],
+                    "properties": {f"field_{j:02d}": {"type": "string", "description": pad(300)}
+                                   for j in range(12)}},
+} for i in range(80)]
+json.dump(tools, open(f"{work}/tools.json", "w"))
+json.dump({"mcpServers": {"widgets": {"command": "python3",
+                                      "args": [f"{work}/server.py"],
+                                      "env": {"TOOLS_FILE": f"{work}/tools.json"}}}},
+          open(f"{work}/mcp.json", "w"))
+print(f"  one stub schema is {len(json.dumps(tools[0])):,} bytes", file=sys.stderr)
+PY
+
+run() {  # run <out.json> <prompt> [flags...]
+  local out="$1" prompt="$2"; shift 2
+  ( cd "$WORK/empty" && claude -p "$prompt" \
+      --output-format stream-json --verbose \
+      --restricted --strict-mcp-config \
+      --mcp-config "$WORK/mcp.json" "$@" < /dev/null > "$out" )
+}
+
+session() {  # session <tag> <turn-3 prompt>
+  local tag="$1" third="$2" sid
+  sid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  run "$WORK/${tag}_t1.json" ok --session-id "$sid"
+  run "$WORK/${tag}_t2.json" ok --resume "$sid"
+  run "$WORK/${tag}_t3.json" "$third" --allowedTools ToolSearch --resume "$sid"
+  run "$WORK/${tag}_t4.json" ok --resume "$sid"
+  run "$WORK/${tag}_t5.json" ok --resume "$sid"
+}
+
+echo "claude $(claude --version)" >&2
+
+echo "  row 'nothing': four turns of 'ok'..." >&2
+session nothing "ok"
+
+echo "  row 'exact name': turn 3 loads one schema by name..." >&2
+session exact "Load the schema for the tool named mcp__widgets__widget_007 with ToolSearch, using an exact select query. Do not call the tool. Then reply done."
+
+echo "  row 'keyword': turn 3 searches for the same tool by keyword..." >&2
+session keyword "I need to read a stored widget value. Use ToolSearch with a keyword query to find the right tool. Do not call it. Then reply done."
+
+python3 - "$WORK" <<'PY'
+import json, os, re, sys
+work = sys.argv[1]
+
+def calls(path):
+    """one entry per API call: (input, written, read, tool names, searched tools)"""
+    out, last = [], None
+    for line in open(path):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "assistant":
+            u = d["message"].get("usage", {})
+            key = (u.get("input_tokens", 0), u.get("cache_creation_input_tokens", 0),
+                   u.get("cache_read_input_tokens", 0))
+            if key != last:
+                last = key
+                names = [c.get("name") for c in d["message"].get("content", [])
+                         if c.get("type") == "tool_use"]
+                out.append(key + (names,))
+        if d.get("type") == "user" and isinstance(d.get("message", {}).get("content"), list):
+            for c in d["message"]["content"]:
+                if c.get("type") == "tool_result" and out:
+                    found = sorted(set(re.findall(r"widget_\d{3}", json.dumps(c.get("content")))))
+                    if found:
+                        out[-1] = out[-1][:3] + (out[-1][3], found)
+    return out
+
+rows = []
+for tag in ("nothing", "exact", "keyword"):
+    t3 = calls(f"{work}/{tag}_t3.json")
+    t4 = calls(f"{work}/{tag}_t4.json")
+    t5 = calls(f"{work}/{tag}_t5.json")
+    written = sum(c[1] for c in t3)
+    read4 = t4[0][2] if t4 else 0
+    read5 = t5[0][2] if t5 else 0
+    searched = []
+    for c in t3:
+        if len(c) > 4:
+            searched = c[4]
+    used = any("ToolSearch" in c[3] for c in t3)
+    rows.append((tag, written, read4, read5, len(searched), used))
+
+base = rows[0][2]
+print()
+print("  80 stub MCP tools, one 4.5 KB schema each. Prompt 'ok' except turn 3.")
+print()
+print("    turn 3                      schemas  written t3   read back t4   read back t5")
+for tag, written, read4, read5, n, used in rows:
+    label = {"nothing": "nothing ('ok')",
+             "exact":   "ToolSearch, exact name",
+             "keyword": "ToolSearch, keyword"}[tag]
+    print(f"    {label:26s} {n:7d}  {written:10,}  {read4:13,}  {read5:13,}")
+print()
+if not rows[1][5] and not rows[2][5]:
+    print("  No ToolSearch on this build: your schemas are in the prefix from turn 1,")
+    print("  and there is nothing to rent. Compare with ./mcp-name-tax.")
+else:
+    print("  The schema is not loaded for one call. It is written into the cached")
+    print("  prefix and read back on every call until the session ends.")
+PY

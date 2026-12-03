@@ -445,3 +445,54 @@ live in a temp directory and are deleted on exit.
 If turn 3 comes back with a written column in the thousands, that session had
 not flipped to a cache read yet and turn 4 cannot be read as a frozen
 catalogue — the script says so. Run it again warm.
+
+## Deferring a schema is not a discount. It is a meter.
+
+`mcp-name-tax` above says the schemas left the prompt: only tool names are in
+the prefix now, 12 to 35 tokens each, and inflating a schema 5.3x moved the
+prompt by 3 tokens. That reads like a straight saving — until you remember the
+model cannot call a tool whose schema it has never seen. So the schema arrives
+somewhere. `schema-rent` measures where it goes after it arrives.
+
+A throwaway stub MCP server with 80 tools, all with the same 4,518-byte schema.
+One session per row, four turns of the prompt `ok`, except turn 3. Claude Code
+2.1.335, Opus 5.5, Linux container, `--restricted --strict-mcp-config`.
+
+```
+   turn 3                   schemas   written t3   read t4   read t5
+   nothing ('ok')                 0           94    33,512    33,601
+   ToolSearch, exact name         1        1,718    35,128    35,137
+   ToolSearch, keyword            5        7,476    40,884    41,057
+```
+
+A loaded schema is not loaded for one call. It is written into the cached prefix
+and read back on every call after it. Turn 5 still carries it: **+1,536 tokens
+for the one tool, +7,456 for the keyword search**, on every call until the
+session ends.
+
+The keyword query is the part worth knowing about. It loaded five schemas to
+answer a question about one tool, and all five stay. Naming the tool exactly —
+an exact `select:` query — cost a fifth as much.
+
+A new session starts clean: every row begins at the same 27,608-token cache
+read. Inside a session I did not find anything that gives the schema back,
+which is the same shape as the agent catalogue in `agent-freeze`.
+
+### Caveats
+
+- Stub tools, 4.5 KB each. Real MCP schemas vary from a few hundred bytes to
+  tens of KB, so your per-lookup number is whatever your fattest tools weigh.
+- This is `claude -p --resume`, not a long interactive session, which is the
+  case most people actually run. Same caveat as `agent-freeze`.
+- It does not test whether `/clear` or a compaction drops a loaded schema.
+
+### Repeat it
+
+```sh
+./schema-rent
+```
+
+Fifteen API calls across three sessions, prompt `ok` except turn 3. The stub
+server and its tool list live in a temp directory and are deleted on exit. If
+your build still ships full schemas in the prompt, there is nothing to rent and
+the script says so.
