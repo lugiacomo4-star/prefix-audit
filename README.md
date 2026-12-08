@@ -496,3 +496,61 @@ Fifteen API calls across three sessions, prompt `ok` except turn 3. The stub
 server and its tool list live in a temp directory and are deleted on exit. If
 your build still ships full schemas in the prompt, there is nothing to rent and
 the script says so.
+
+## The file you did not read is still on the bill
+
+`schema-rent` showed that a tool schema loaded on demand is written into the
+cached prefix and read back on every later call in the session. A file you read
+is the same shape of cost and far bigger. `read-rent` prices it, and prices the
+obvious way out: hand the reading to a subagent.
+
+One 41,021-byte file of plain prose, `ledger.txt`. Four sessions, four turns
+each, prompt `ok` except turn 2. Claude Code 2.1.339, Linux, `--restricted
+--strict-mcp-config`, no MCP servers.
+
+```
+   turn 2                 calls   written t2   billed t2   read back t3   read back t4
+   'ok', empty dir            1        3,958      16,798         16,794         16,866
+   'ok', file present         3       13,269      63,786         30,017         30,125
+   Read, main thread          2       13,106      46,669         29,854         29,861
+   Read, in a subagent        4       17,779      72,012         17,433         17,530
+
+   Floor ('ok' in an empty directory): 16,794 read back per call.
+     'ok', file present      +13,223 per call from turn 3 on
+     Read, main thread       +13,060 per call from turn 3 on
+     Read, in a subagent        +639 per call from turn 3 on
+```
+
+Reading the file in the main thread costs **+13,060 tokens on every call after
+it**, for the rest of the session, whether the next turn needs the file or not.
+The same file read inside a subagent costs **+639**. The subagent's own context
+is not in the parent's prefix; what comes back is the line it reports. On a
+four-turn session that pays for itself at the first call after the read.
+
+The second row is the one I did not plan. `'ok', file present` is the same four
+turns of `ok` as the floor, in a directory that happens to contain `ledger.txt`.
+Nobody asked for the file. The model read it anyway, in all six runs I have,
+and from then on it pays **+13,223 per call** — slightly more than if I had
+asked for it, because it ran a directory listing first.
+
+The first version of this script did not have that row. Its control session was
+the floor, and the control session kept reading the file, so the floor was not a
+floor. That is why `'ok', empty dir` exists.
+
+### Caveats
+
+- 41 KB of prose. Your number scales with the file, not with this one.
+- `claude -p --resume`, not a long interactive session. Same caveat as
+  `agent-freeze` and `schema-rent`.
+- Three runs. The read-back columns moved by under 90 tokens between runs; the
+  `written t2` column did not, which is why the comparison is on read-back.
+- Not tested: whether `/clear` or a compaction drops the file from the prefix.
+
+### Repeat it
+
+```sh
+./read-rent
+```
+
+Sixteen API calls across four sessions, prompt `ok` except turn 2. The 41 KB
+file is generated in a temp directory and deleted on exit.

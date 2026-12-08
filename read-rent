@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# read-rent — what one file read costs on every call after it
+#
+# schema-rent showed that a tool schema loaded on demand is written into the
+# cached prefix and read back on every later call in the session. A file you
+# read is the same shape of cost, and much bigger. This script prices it, and
+# prices the obvious way out: let a subagent do the reading instead.
+#
+# Three sessions, four turns each, prompt 'ok' except turn 2:
+#   nothing            — the floor
+#   Read, main thread  — turn 2 reads a 40 KB file in the main thread
+#   Read, in a subagent— turn 2 sends a subagent to read the same file
+#
+#   Usage:  ./read-rent          (12+ API calls, prompt 'ok' except turn 2)
+set -euo pipefail
+
+command -v claude  >/dev/null || { echo "claude not found in PATH"  >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+WORK="$(mktemp -d -t read-rent.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/work" "$WORK/empty"
+echo '{"mcpServers": {}}' > "$WORK/mcp.json"
+RAW="${READ_RENT_RAW:-}"
+
+python3 - "$WORK/work/ledger.txt" <<'PY'
+import sys
+# one deterministic 40 KB file: plain prose lines, no code, nothing to be clever about
+line = ("shelf {i:04d} holds the stored widget value for the workspace record "
+        "and the identifier is passed through unchanged on every call\n")
+with open(sys.argv[1], "w") as f:
+    i = 0
+    while f.tell() < 40 * 1024:
+        f.write(line.format(i=i)); i += 1
+print(f"  the file is {open(sys.argv[1]).read().__len__():,} bytes, {i} lines", file=sys.stderr)
+PY
+
+RUNDIR="$WORK/work"
+
+run() {  # run <out.json> <prompt> [flags...]
+  local out="$1" prompt="$2"; shift 2
+  ( cd "$RUNDIR" && claude -p "$prompt" \
+      --output-format stream-json --verbose \
+      --restricted --strict-mcp-config --mcp-config "$WORK/mcp.json" \
+      "$@" < /dev/null > "$out" )
+  [ -n "$RAW" ] && cp "$out" "$RAW/" || true
+}
+
+session() {  # session <tag> <turn-2 prompt> [extra flags for turn 2]
+  local tag="$1" second="$2"; shift 2
+  local sid
+  sid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  run "$WORK/${tag}_t1.json" ok --session-id "$sid"
+  run "$WORK/${tag}_t2.json" "$second" --resume "$sid" "$@"
+  run "$WORK/${tag}_t3.json" ok --resume "$sid"
+  run "$WORK/${tag}_t4.json" ok --resume "$sid"
+}
+
+echo "claude $(claude --version)" >&2
+
+echo "  row 'empty dir': four turns of 'ok', nothing on disk..." >&2
+RUNDIR="$WORK/empty" session empty "ok"
+
+echo "  row 'file present': four turns of 'ok', ledger.txt sitting there..." >&2
+RUNDIR="$WORK/work"  session nothing "ok"
+
+echo "  row 'main thread': turn 2 reads ledger.txt here..." >&2
+session main "Read the file ledger.txt in this directory, all of it, then reply done." \
+  --allowedTools Read
+
+echo "  row 'subagent': turn 2 sends a subagent to read it..." >&2
+session sub "Use the Task tool to send one subagent to read the file ledger.txt in this directory, all of it, and report back a single line. Do not read the file yourself. Then reply done." \
+  --allowedTools "Task,Read"
+
+python3 - "$WORK" <<'PY'
+import json, sys
+work = sys.argv[1]
+
+def calls(path):
+    """one entry per API call: (input, written, read, tool names)"""
+    out, last = [], None
+    for line in open(path):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "assistant":
+            u = d["message"].get("usage", {})
+            key = (u.get("input_tokens", 0), u.get("cache_creation_input_tokens", 0),
+                   u.get("cache_read_input_tokens", 0))
+            if key != last:
+                last = key
+                names = [c.get("name") for c in d["message"].get("content", [])
+                         if c.get("type") == "tool_use"]
+                out.append(key + (names,))
+    return out
+
+def tools_of(cs):
+    return sorted({n for c in cs for n in c[3] if n})
+
+rows = []
+for tag in ("empty", "nothing", "main", "sub"):
+    t2 = calls(f"{work}/{tag}_t2.json")
+    t3 = calls(f"{work}/{tag}_t3.json")
+    t4 = calls(f"{work}/{tag}_t4.json")
+    written = sum(c[1] for c in t2)
+    billed  = sum(c[0] + c[1] + c[2] for c in t2)
+    rows.append((tag, len(t2), written, billed,
+                 t3[0][2] if t3 else 0, t4[0][2] if t4 else 0,
+                 tools_of(t2), tools_of(t3), tools_of(t4)))
+
+print()
+print("  One 40 KB file. Four turns per session, prompt 'ok' except turn 2.")
+print()
+print("    turn 2                 calls   written t2   billed t2   read back t3   read back t4")
+label = {"empty":   "'ok', empty dir", "nothing": "'ok', file present",
+         "main":    "Read, main thread", "sub":     "Read, in a subagent"}
+for tag, n, written, billed, r3, r4, t2t, t3t, t4t in rows:
+    print(f"    {label[tag]:21s} {n:5d}  {written:11,}  {billed:10,}  {r3:13,}  {r4:13,}")
+print()
+print("  Turns 3 and 4 are the bare word 'ok'. What each turn reached for anyway:")
+for tag, n, written, billed, r3, r4, t2t, t3t, t4t in rows:
+    print(f"    {label[tag]:21s} t2 {','.join(t2t) or '-':14s} "
+          f"t3 {','.join(t3t) or '-':14s} t4 {','.join(t4t) or '-'}")
+print()
+
+# The floor is only a floor while the control session has not touched the disk.
+# It reads the directory on its own more often than not, so say which cell is clean.
+floor = rows[0]
+if floor[6] or floor[7]:
+    print("  WARNING: the empty-dir session used tools; it is not a floor this run.")
+print(f"  Floor ('ok' in an empty directory): {floor[4]:,} read back per call.")
+for tag, n, written, billed, r3, r4, t2t, t3t, t4t in rows[1:]:
+    print(f"    {label[tag]:21s} {r3-floor[4]:+9,} per call from turn 3 on")
+print()
+print("  'written t2' is what turn 2 added to the cached prefix. 'read back' is what")
+print("  every later call in that session pays for it, whether it needs the file or not.")
+PY
