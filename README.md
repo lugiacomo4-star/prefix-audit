@@ -529,7 +529,8 @@ four-turn session that pays for itself at the first call after the read.
 
 The second row is the one I did not plan. `'ok', file present` is the same four
 turns of `ok` as the floor, in a directory that happens to contain `ledger.txt`.
-Nobody asked for the file. The model read it anyway, in all six runs I have,
+Nobody asked for the file. The model read it anyway, in all nine runs I have
+across three versions of this script,
 and from then on it pays **+13,223 per call** — slightly more than if I had
 asked for it, because it ran a directory listing first.
 
