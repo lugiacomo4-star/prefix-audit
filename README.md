@@ -555,3 +555,67 @@ floor. That is why `'ok', empty dir` exists.
 
 Sixteen API calls across four sessions, prompt `ok` except turn 2. The 41 KB
 file is generated in a temp directory and deleted on exit.
+
+## md-rent — your CLAUDE.md is read back on every call, and `@import` does not help
+
+`read-rent` priced a file you read: 41 KB in the main thread, +13,060 on every
+later call. `md-rent` prices the file nobody chose to read. Claude Code loads
+`CLAUDE.md` before your first word, and it sits in the cached prefix for the
+rest of the session.
+
+Five sessions, four turns each, prompt `ok` on **every** turn. Nothing is ever
+read. The only difference is the `CLAUDE.md` the session starts in.
+
+    session                      billed t1   read back t2   read back t3   read back t4
+    no CLAUDE.md                  15,376         11,478         15,415         15,578
+    CLAUDE.md 1 KB                15,378         15,960         16,109         16,285
+    CLAUDE.md 10 KB               15,378         15,376         18,992         19,237
+    CLAUDE.md 40 KB               15,378         15,376         28,720         28,893
+    CLAUDE.md @imports 40 KB      15,376         15,374         28,922         29,181
+
+Against the no-`CLAUDE.md` floor, per call at turns 3 and 4:
+
+| CLAUDE.md | per call |
+|---|---|
+| 1 KB (1,049 B) | **+700** |
+| 10 KB (10,337 B) | **+3,618** |
+| 40 KB (41,039 B) | **+13,310** |
+| 3 lines, `@import` of the same 40 KB | **+13,555** |
+
+Two things fall out of that table.
+
+A 41 KB `CLAUDE.md` costs **+13,310 per call**. `read-rent` measured +13,060 per
+call for *reading* a 41 KB file in the main thread. Within 2% of each other: the
+rent does not care whether you asked. It only cares what is in the prefix.
+
+And `@import` is not lazy. A three-line `CLAUDE.md` that imports 40 KB of notes
+costs **+13,555**, which is *more* than pasting the same 40 KB inline, in all
+three runs (+245, +456, +302). The import is resolved into the prefix; splitting
+your rules across files changes where you edit them, not what you pay.
+
+Fitting the 10 KB and 40 KB rows gives roughly **0.32 tokens per byte plus a
+fixed ~280** for having a `CLAUDE.md` at all. The 1 KB row is where that fixed
+part shows: +700 for a file whose text is about 330 tokens.
+
+### Caveats
+
+- Turn 2 is left out of the deltas. On the floor session it came back at 11,478
+  against 15,415 at turn 3: the prefix is not settled yet. Turns 3 and 4 are.
+- Repetitive prose. 0.32 tokens per byte is high for English; your rules will
+  tokenise differently. The shape holds, the constant will not.
+- A user-level `~/.claude/CLAUDE.md` is present in every row, floor included, so
+  it cancels out of the deltas but not out of your own bill.
+- `claude -p --resume`, not a long interactive session. Same caveat as
+  `read-rent` and `schema-rent`.
+- Three runs. The 10 KB, 40 KB and `@import` rows moved by under 120 tokens
+  between runs. The 1 KB row moved by 287 (590 / 877 / 700): too small to trust
+  to the token.
+
+### Repeat it
+
+```sh
+./md-rent
+```
+
+Twenty API calls across five sessions, prompt `ok` every turn. The CLAUDE.md
+files are generated in a temp directory and deleted on exit.

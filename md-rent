@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# md-rent — what CLAUDE.md costs on every API call of the session
+#
+# read-rent showed that a file you read is written into the cached prefix and
+# read back on every later call. CLAUDE.md is the same shape of cost, except
+# nobody chose to pay it: Claude Code loads it before your first word, and it
+# is read back on every call until the session ends.
+#
+# Five sessions, four turns each, prompt 'ok' on every turn. Nothing is ever
+# read. The only thing that differs is the CLAUDE.md the session starts in:
+#   empty    — no project CLAUDE.md at all (the floor)
+#   1 KB / 10 KB / 40 KB
+#   @import  — a 3-line CLAUDE.md that @imports the same 40 KB of notes
+#
+#   Usage:  ./md-rent        (20 API calls, prompt 'ok' every turn)
+set -euo pipefail
+
+command -v claude  >/dev/null || { echo "claude not found in PATH"  >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+WORK="$(mktemp -d -t md-rent)"
+trap 'rm -rf "$WORK"' EXIT
+echo '{"mcpServers": {}}' > "$WORK/mcp.json"
+RAW="${MD_RENT_RAW:-}"
+
+python3 - "$WORK" <<'PY'
+import os, sys
+work = sys.argv[1]
+line = ("- shelf {i:04d} holds the stored widget value for the workspace record "
+        "and the identifier is passed through unchanged on every call\n")
+
+def body(target):
+    out, n, i = [], 0, 0
+    while n < target:
+        s = line.format(i=i); out.append(s); n += len(s); i += 1
+    return "".join(out)
+
+for name, kb in (("empty", None), ("kb1", 1), ("kb10", 10), ("kb40", 40)):
+    d = os.path.join(work, name); os.makedirs(d, exist_ok=True)
+    if kb is None:
+        continue
+    with open(os.path.join(d, "CLAUDE.md"), "w") as f:
+        f.write("# Project notes\n\n" + body(kb * 1024))
+
+d = os.path.join(work, "imp"); os.makedirs(d, exist_ok=True)
+with open(os.path.join(d, "notes.md"), "w") as f:
+    f.write("# Project notes\n\n" + body(40 * 1024))
+with open(os.path.join(d, "CLAUDE.md"), "w") as f:
+    f.write("# Project notes\n\nSee @notes.md for the shelf table.\n")
+
+for name in ("kb1", "kb10", "kb40"):
+    p = os.path.join(work, name, "CLAUDE.md")
+    print("  %s: CLAUDE.md is %s bytes" % (name, format(os.path.getsize(p), ",")), file=sys.stderr)
+print("  imp: CLAUDE.md is %s bytes, notes.md is %s bytes" % (
+    format(os.path.getsize(os.path.join(work, "imp", "CLAUDE.md")), ","),
+    format(os.path.getsize(os.path.join(work, "imp", "notes.md")), ",")), file=sys.stderr)
+PY
+
+run() {  # run <dir> <out.json> <prompt> [flags...]
+  local dir="$1" out="$2" prompt="$3"; shift 3
+  ( cd "$dir" && claude -p "$prompt" \
+      --output-format stream-json --verbose \
+      --restricted --strict-mcp-config --mcp-config "$WORK/mcp.json" \
+      "$@" < /dev/null > "$out" )
+  [ -n "$RAW" ] && cp "$out" "$RAW/" || true
+}
+
+session() {  # session <tag>
+  local tag="$1" sid
+  sid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  run "$WORK/$tag" "$WORK/${tag}_t1.json" ok --session-id "$sid"
+  run "$WORK/$tag" "$WORK/${tag}_t2.json" ok --resume "$sid"
+  run "$WORK/$tag" "$WORK/${tag}_t3.json" ok --resume "$sid"
+  run "$WORK/$tag" "$WORK/${tag}_t4.json" ok --resume "$sid"
+}
+
+echo "claude $(claude --version)" >&2
+for tag in empty kb1 kb10 kb40 imp; do
+  echo "  row $tag: four turns of 'ok'..." >&2
+  session "$tag"
+done
+
+python3 - "$WORK" <<'PY'
+import json, sys, os
+work = sys.argv[1]
+
+def calls(path):
+    out, last = [], None
+    for line in open(path):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "assistant":
+            u = d["message"].get("usage", {})
+            key = (u.get("input_tokens", 0), u.get("cache_creation_input_tokens", 0),
+                   u.get("cache_read_input_tokens", 0))
+            if key != last:
+                last = key
+                out.append(key)
+    return out
+
+label = {"empty": "no CLAUDE.md", "kb1": "CLAUDE.md 1 KB", "kb10": "CLAUDE.md 10 KB",
+         "kb40": "CLAUDE.md 40 KB", "imp": "CLAUDE.md @imports 40 KB"}
+size = {"empty": 0}
+for tag in ("kb1", "kb10", "kb40"):
+    size[tag] = os.path.getsize(os.path.join(work, tag, "CLAUDE.md"))
+size["imp"] = os.path.getsize(os.path.join(work, "imp", "notes.md"))
+
+rows = {}
+for tag in ("empty", "kb1", "kb10", "kb40", "imp"):
+    t = [calls(os.path.join(work, "%s_t%d.json" % (tag, i))) for i in (1, 2, 3, 4)]
+    rows[tag] = (sum(t[0][0]) if t[0] else 0,
+                 t[1][0][2] if t[1] else 0,
+                 t[2][0][2] if t[2] else 0,
+                 t[3][0][2] if t[3] else 0)
+
+print()
+print("  Four turns per session, prompt 'ok' on every turn. Nothing is ever read.")
+print()
+print("    session                      billed t1   read back t2   read back t3   read back t4")
+for tag in ("empty", "kb1", "kb10", "kb40", "imp"):
+    b, r2, r3, r4 = rows[tag]
+    print("    %-26s %9s   %12s   %12s   %12s" % (label[tag], format(b, ","),
+          format(r2, ","), format(r3, ","), format(r4, ",")))
+f = rows["empty"]
+print()
+print("  Against the no-CLAUDE.md floor, per call at turns 3 and 4 (steady state):")
+for tag in ("kb1", "kb10", "kb40", "imp"):
+    r = rows[tag]
+    d = [r[2] - f[2], r[3] - f[3]]
+    avg = sum(d) / len(d)
+    per_kb = avg / (size[tag] / 1024.0) if size[tag] else 0
+    print("    %-26s %+9.0f per call   (%5.1f tokens per KB of notes)" % (label[tag], avg, per_kb))
+print()
+print("  Turn 2 is left out of the deltas: the cached prefix is not settled yet.")
+print()
+PY
