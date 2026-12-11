@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# compact-rent — does /compact give back the schemas a session has loaded?
+#
+# schema-rent showed that a keyword ToolSearch writes five schemas into the
+# cached prefix and every later call reads them back until the session ends.
+# Two readers asked the obvious next question: does /compact clear them?
+#
+# Same throwaway MCP server: 80 stub tools, one 4.5 KB schema each. Three
+# sessions, six turns, prompt 'ok' except where noted:
+#   control            — no lookup,           turn 4 is /compact
+#   keyword            — keyword lookup on t3, turn 4 is 'ok'
+#   keyword + compact  — keyword lookup on t3, turn 4 is /compact
+# The prefix on turns 5 and 6 is what the rest of the session pays per call.
+#
+#   Usage:  ./compact-rent          (18 runs of claude -p, plus the compaction)
+set -euo pipefail
+
+command -v claude  >/dev/null || { echo "claude not found in PATH"  >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+WORK="$(mktemp -d -t compact-rent.XXXXXX)"
+RAW="${COMPACT_RENT_RAW:-}"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/empty"
+
+# ------------------------------------------------------------- the stub server
+cat > "$WORK/server.py" <<'PY'
+import json, os, sys
+TOOLS = json.load(open(os.environ["TOOLS_FILE"]))
+def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: req = json.loads(line)
+    except ValueError: continue
+    method, rid = req.get("method"), req.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "widgets", "version": "1.0.0"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"content": [
+            {"type": "text", "text": "7"}]}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+PY
+
+python3 - "$WORK" <<'PY'
+import json, sys
+work = sys.argv[1]
+F = ("Pass the identifier exactly as it appears in the workspace record; the call "
+     "fails on a trailing space and does not normalise case. ")
+def pad(k):
+    s = F * ((k // len(F)) + 1)
+    return s[:k]
+# 80 tools, one shape, so every schema loaded costs the same
+tools = [{
+    "name": f"widget_{i:03d}",
+    "description": f"Reads the stored widget value for shelf {i:03d} and returns the record. " + pad(120),
+    "inputSchema": {"type": "object", "required": ["field_00"],
+                    "properties": {f"field_{j:02d}": {"type": "string", "description": pad(300)}
+                                   for j in range(12)}},
+} for i in range(80)]
+json.dump(tools, open(f"{work}/tools.json", "w"))
+json.dump({"mcpServers": {"widgets": {"command": "python3",
+                                      "args": [f"{work}/server.py"],
+                                      "env": {"TOOLS_FILE": f"{work}/tools.json"}}}},
+          open(f"{work}/mcp.json", "w"))
+print(f"  one stub schema is {len(json.dumps(tools[0])):,} bytes", file=sys.stderr)
+PY
+
+run() {  # run <out.json> <prompt> [flags...]
+  local out="$1" prompt="$2"; shift 2
+  ( cd "$WORK/empty" && claude -p "$prompt" \
+      --output-format stream-json --verbose \
+      --restricted --strict-mcp-config \
+      --mcp-config "$WORK/mcp.json" "$@" < /dev/null > "$out" ) || true
+  [ -n "$RAW" ] && cp "$out" "$RAW/" || true
+}
+
+KEYWORD="I need to read a stored widget value. Use ToolSearch with a keyword query to find the right tool. Do not call it. Then reply done."
+
+session() {  # session <tag> <turn-3 prompt> <turn-4 prompt>
+  local tag="$1" third="$2" fourth="$3" sid
+  sid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  run "$WORK/${tag}_t1.json" ok --session-id "$sid"
+  run "$WORK/${tag}_t2.json" ok --resume "$sid"
+  run "$WORK/${tag}_t3.json" "$third" --allowedTools ToolSearch --resume "$sid"
+  run "$WORK/${tag}_t4.json" "$fourth" --resume "$sid"
+  run "$WORK/${tag}_t5.json" ok --resume "$sid"
+  run "$WORK/${tag}_t6.json" ok --resume "$sid"
+}
+
+echo "claude $(claude --version)" >&2
+echo "  row 'control': no lookup, turn 4 is /compact..." >&2
+session control "ok" "/compact"
+echo "  row 'keyword': keyword lookup on turn 3, no compaction..." >&2
+session keyword "$KEYWORD" "ok"
+echo "  row 'keyword + compact': keyword lookup on turn 3, turn 4 is /compact..." >&2
+session kwcompact "$KEYWORD" "/compact"
+
+python3 - "$WORK" <<'PY2'
+import json, re, sys
+work = sys.argv[1]
+
+def parse(path):
+    calls, last, events, result = [], None, [], None
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return calls, events, result
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        t = d.get("type")
+        if t == "assistant":
+            u = d["message"].get("usage", {})
+            key = (u.get("input_tokens", 0), u.get("cache_creation_input_tokens", 0),
+                   u.get("cache_read_input_tokens", 0))
+            if key != last:
+                last = key
+                calls.append(key)
+        elif t == "system" and d.get("subtype") not in ("init", "status"):
+            events.append(d.get("subtype"))
+        elif t == "result":
+            result = (str(d.get("result") or "")[:80]).replace("\n", " ")
+    return calls, events, result
+
+def prefix(calls):
+    return sum(calls[0]) if calls else 0
+
+rows = []
+for tag in ("control", "keyword", "kwcompact"):
+    p = {n: parse(f"{work}/{tag}_t{n}.json") for n in range(1, 7)}
+    t3w = sum(c[1] for c in p[3][0])
+    rows.append((tag, t3w, prefix(p[4][0]), prefix(p[5][0]), prefix(p[6][0]),
+                 p[4][1], p[4][2], len(p[4][0])))
+
+label = {"control": "control + /compact", "keyword": "keyword, no compact",
+         "kwcompact": "keyword + /compact"}
+print()
+print("  80 stub MCP tools, one 4.5 KB schema each. Prompt 'ok' except turns 3-4.")
+print("  'prefix' = input + cache written + cache read on the first call of the turn.")
+print()
+print("    session                 written t3   prefix t4   prefix t5   prefix t6")
+for tag, t3w, p4, p5, p6, ev, res, n4 in rows:
+    print(f"    {label[tag]:22s} {t3w:11,} {p4:11,} {p5:11,} {p6:11,}")
+print()
+for tag, t3w, p4, p5, p6, ev, res, n4 in rows:
+    if tag != "keyword":
+        print(f"  {label[tag]}: turn 4 made {n4} API call(s), events {ev or 'none'}, said: {res!r}")
+print()
+c, k, kc = rows
+print(f"  keyword lookup, kept:      turn 6 is {k[4]-c[4]:+,} against the control")
+print(f"  keyword lookup, compacted: turn 6 is {kc[4]-c[4]:+,} against the control")
+PY2

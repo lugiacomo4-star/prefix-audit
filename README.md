@@ -619,3 +619,64 @@ part shows: +700 for a file whose text is about 330 tokens.
 
 Twenty API calls across five sessions, prompt `ok` every turn. The CLAUDE.md
 files are generated in a temp directory and deleted on exit.
+
+## /compact ends the lease
+
+`schema-rent` above says a tool schema loaded on demand is written into the
+cached prefix and read back on every later call until the session ends. The
+obvious next question, asked by two readers: does `/compact` give it back?
+
+It does, almost all of it. `compact-rent` runs the same throwaway MCP server —
+80 stub tools, one 4,518-byte schema each — for six turns, prompt `ok` except
+turn 3, and changes one thing: whether turn 4 is `/compact`.
+
+Claude Code 2.1.341, macOS, empty project, `--restricted --strict-mcp-config`.
+Three runs; the numbers below are the last one.
+
+    prompt: 'ok'   ('prefix' = input + cache written + cache read, first call of the turn)
+
+      session                 written t3   prefix t4   prefix t5   prefix t6
+      control + /compact             153           0      17,442      17,503
+      keyword, no compact          7,479      24,187      24,219      24,299
+      keyword + /compact           7,478           0      18,083      18,167
+
+Same lookup, same five schemas written at turn 3. The session that compacted
+reads back 18,167 per call afterwards; the one that did not reads back 24,299.
+The compaction gave back 6,132 tokens per call, for the rest of the session.
+
+Against the control, at turn 6:
+
+* keyword lookup, kept: **+6,796** per call
+* keyword lookup, compacted: **+664** per call
+
+Three runs: +6,685 / +6,695 / +6,796 kept, +624 / +569 / +664 compacted. About
+90% of the rent comes back, every time.
+
+What does not come back is the last 600-odd tokens. The schemas are gone from
+the prefix, but something the lookup produced survives the compaction and rides
+into the new one. I have not established what it is, only that it is two orders
+of magnitude smaller than what it replaced.
+
+#### Caveats
+
+* **Stub tools, 4.5 KB each.** Your per-lookup number is whatever your fattest
+  tools weigh. The ratio is the finding, not the absolute.
+* **The compaction's own cost is not in this table.** Turn 4 emits a
+  `compact_boundary` and no assistant message carrying usage, so the
+  summarisation call is invisible to this script. `/compact` is not free; it is
+  just not measured here.
+* `claude -p --resume`, not a long interactive session. Same caveat as
+  `schema-rent`, `read-rent` and `md-rent`.
+* `/clear` is not tested. It starts a new session, which every row already
+  shows is clean.
+* Not tested on a file read or a `CLAUDE.md`. Those are the next two.
+
+#### Repeat it
+
+    ./compact-rent
+
+Eighteen runs of `claude -p` across three sessions, plus the two compactions.
+The stub server and its tool list live in a temp directory and are deleted on
+exit. If turn 4 comes back with an API call and no `compact_boundary`, the
+compaction did not happen and the row cannot be read as compacted — the script
+prints what turn 4 did, so check that line first.
