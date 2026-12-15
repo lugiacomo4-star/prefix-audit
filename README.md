@@ -680,3 +680,107 @@ The stub server and its tool list live in a temp directory and are deleted on
 exit. If turn 4 comes back with an API call and no `compact_boundary`, the
 compaction did not happen and the row cannot be read as compacted — the script
 prints what turn 4 did, so check that line first.
+
+## /compact gives the file back too. The CLAUDE.md is a different question.
+
+compact-rent ended on two untested cases, and both were asked for: a file the
+session read, and the CLAUDE.md nobody chose to load. compact-reach measures the
+first one cleanly. The second one turned out not to be the question I thought it
+was, and that is written up below the table.
+
+read-rent priced the file: 41 KB read in the main thread costs about +13,000
+input tokens on every call after it, until the session ends. So: read it, compact
+one turn later, and keep asking.
+
+Eight sessions, eight turns each, prompt `Reply with exactly: ok` except turns 3
+and 4. Turn 3 reads the file; turn 4 is either `ok` or `/compact`. Each arm is
+compared against an empty-directory floor run with exactly the same flags, so the
+compaction is never the only thing that differs between two numbers. Claude Code
+2.1.341, macOS, `--restricted --strict-mcp-config`, no MCP servers. Three runs;
+the numbers below are the last one.
+
+```
+prompt: 'Reply with exactly: ok'   ('prefix' = input + cache written + cache read,
+                                    first call of the turn)
+
+  session                  prefix t5   prefix t6   prefix t7   prefix t8
+  read floor, kept            15,498      15,514      15,530      15,546
+  read floor + /compact       16,309      16,326      16,342      16,358
+  read, kept                  28,579      28,597      28,615      28,633
+  read + /compact             17,246      17,263      17,279      17,295
+```
+
+Against the floor treated the same way, per call at turn 8:
+
+| | per call |
+|---|---|
+| 41 KB file read, kept | +13,087 |
+| 41 KB file read, compacted | +937 |
+
+The compaction handed back 12,150 tokens per call, for the rest of the session.
+Three runs: kept +13,089 / +13,101 / +13,087, compacted +789 / +784 / +937. So
+93 to 94% of the rent comes back, which is the same shape compact-rent found for
+a loaded MCP schema (about 90%), on a cost four times the size.
+
+What stays is 800-odd tokens, the same order as the 664 that survived the schema
+compaction. The file is not summarised into something smaller and kept. It is
+evicted, and a small residue rides into the new context.
+
+### The floor is the part that needed fixing
+
+The first version of this script used `ok` as its filler prompt, like read-rent
+and md-rent. Over eight turns that is long enough for the model to get bored: in
+one run the empty-directory floor decided to build a browser game, tried to write
+a file, was refused, tried again, and grew 6,000 tokens. A floor that writes files
+is not a floor. `Reply with exactly: ok` — prefix-audit's own prompt — returns two
+words and nothing else, and the floors then sit still to the token across all four
+of them. The script now prints a warning when a floor moves more than 600 tokens
+between turns 5 and 8, because the arm measured against it cannot be read.
+
+### What I could not settle: CLAUDE.md is not loaded before your first word
+
+md-rent says a 40 KB CLAUDE.md costs +13,310 per call, and re-running it on this
+machine reproduces that to within 10 tokens: +13,320. But its own table has always
+shown something I wrote past: at turns 1 and 2 every row is the same number, and
+the CLAUDE.md only appears from turn 3 on.
+
+compact-reach has the same CLAUDE.md arm, and under `Reply with exactly: ok` it
+measures +13,320's worth of nothing:
+
+| CLAUDE.md 40 KB, filler prompt | per call, turns 5-8 |
+|---|---|
+| `ok` | +13,345 / +13,325 / +13,220 / +13,251 |
+| `Reply with exactly: ok` | -2 / -2 / -2 / -2 |
+
+Same file, same directory, same build, same eight turns. The only difference is
+how much room the prompt leaves the model. When it is pinned to two words, the
+project CLAUDE.md never enters the prefix at all.
+
+So the sentence in md-rent — "Claude Code loads it before your first word" — is
+wrong on this build. It is loaded later, by something the model does, and I do not
+yet know what triggers it. Until I do, the compaction question cannot be asked:
+there is nothing to give back in the session where it was never loaded, and the
+session where it was loaded is the one whose floor I could not hold still.
+
+That is the next script.
+
+### Caveats
+
+- 41 KB of plain prose. Your number scales with the file, not with this one.
+- `claude -p --resume`, not a long interactive session. Same caveat as schema-rent,
+  read-rent, md-rent and compact-rent.
+- The compaction's own cost is not in this table. Turn 4 emits a `compact_boundary`
+  and no assistant message carrying usage.
+- Three runs. The read rows moved by under 160 tokens between runs.
+
+### Repeat it
+
+```
+./compact-reach
+```
+
+Sixty-four runs of `claude -p` across eight sessions, plus four compactions. The
+41 KB file and the 40 KB CLAUDE.md are generated in a temp directory and deleted
+on exit. If turn 4 comes back with an API call and no `compact_boundary`, the
+compaction did not happen and that row cannot be read as compacted — the script
+prints what turn 4 did, so check that line first.

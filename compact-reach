@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# compact-reach — what /compact actually reaches
+#
+# compact-rent showed that /compact hands back about 90% of a tool schema a
+# session had loaded: +6,796 of rent per call became +664. The post ended on
+# two untested cases, and both were asked for: a file the session read, and
+# the CLAUDE.md nobody chose to load. This script prices them.
+#
+# Eight sessions, six turns each, prompt 'ok' except turns 3 and 4:
+#   read, kept         — 40 KB file, Read on turn 3,  turn 4 is 'ok'
+#   read + /compact    — 40 KB file, Read on turn 3,  turn 4 is /compact
+#   CLAUDE.md, kept    — 40 KB CLAUDE.md, no read,    turn 4 is 'ok'
+#   CLAUDE.md+/compact — 40 KB CLAUDE.md, no read,    turn 4 is /compact
+# plus one empty-directory floor per pair, run with exactly the same flags.
+#
+# Each arm is compared against the floor that was treated the same way, so the
+# compaction is never the only thing that differs between two numbers.
+#
+#   Usage:  ./compact-reach        (64 runs of claude -p, plus four compactions)
+set -euo pipefail
+
+command -v claude  >/dev/null || { echo "claude not found in PATH"  >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+WORK="$(mktemp -d -t compact-reach.XXXXXX)"
+RAW="${COMPACT_REACH_RAW:-}"
+trap 'rm -rf "$WORK"' EXIT
+echo '{"mcpServers": {}}' > "$WORK/mcp.json"
+
+python3 - "$WORK" <<'PY'
+import os, sys
+work = sys.argv[1]
+line = ("shelf {i:04d} holds the stored widget value for the workspace record "
+        "and the identifier is passed through unchanged on every call\n")
+
+def body(target):
+    out, n, i = [], 0, 0
+    while n < target:
+        s = line.format(i=i); out.append(s); n += len(s); i += 1
+    return "".join(out)
+
+# three directories: empty, one with a 40 KB file to read, one with a 40 KB CLAUDE.md
+for name in ("empty", "file", "md"):
+    os.makedirs(os.path.join(work, name), exist_ok=True)
+with open(os.path.join(work, "file", "ledger.txt"), "w") as f:
+    f.write(body(40 * 1024))
+with open(os.path.join(work, "md", "CLAUDE.md"), "w") as f:
+    f.write("# Project notes\n\n" + body(40 * 1024))
+
+print("  ledger.txt is %s bytes, CLAUDE.md is %s bytes" % (
+    format(os.path.getsize(os.path.join(work, "file", "ledger.txt")), ","),
+    format(os.path.getsize(os.path.join(work, "md", "CLAUDE.md")), ",")), file=sys.stderr)
+PY
+
+run() {  # run <dir> <out.json> <prompt> [flags...]
+  local dir="$1" out="$2" prompt="$3"; shift 3
+  ( cd "$dir" && claude -p "$prompt" \
+      --output-format stream-json --verbose \
+      --restricted --strict-mcp-config --mcp-config "$WORK/mcp.json" \
+      "$@" < /dev/null > "$out" ) || true
+  [ -n "$RAW" ] && cp "$out" "$RAW/" || true
+}
+
+READ="Read the file ledger.txt in this directory, all of it, then reply done."
+# The filler prompt is prefix-audit's own: a bare 'ok' over eight turns lets the
+# model start inventing work, and an empty-directory floor that writes a file is
+# not a floor. This one reliably returns two words and nothing else.
+FILL="Reply with exactly: ok"
+
+# --allowedTools Read is passed ONLY to the arms that read, and to their own floor.
+# Passing it to a session that never reads keeps the prefix from settling and the
+# project CLAUDE.md never lands in it — which is exactly the thing being measured.
+session() {  # session <tag> <dir> <turn-3 prompt> <turn-4 prompt> [extra turn-3 flags...]
+  local tag="$1" dir="$2" third="$3" fourth="$4"; shift 4
+  local sid
+  sid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  run "$WORK/$dir" "$WORK/${tag}_t1.json" "$FILL" --session-id "$sid"
+  run "$WORK/$dir" "$WORK/${tag}_t2.json" "$FILL" --resume "$sid"
+  run "$WORK/$dir" "$WORK/${tag}_t3.json" "$third" --resume "$sid" "$@"
+  run "$WORK/$dir" "$WORK/${tag}_t4.json" "$fourth" --resume "$sid"
+  run "$WORK/$dir" "$WORK/${tag}_t5.json" "$FILL" --resume "$sid"
+  run "$WORK/$dir" "$WORK/${tag}_t6.json" "$FILL" --resume "$sid"
+  run "$WORK/$dir" "$WORK/${tag}_t7.json" "$FILL" --resume "$sid"
+  run "$WORK/$dir" "$WORK/${tag}_t8.json" "$FILL" --resume "$sid"
+}
+
+echo "claude $(claude --version)" >&2
+echo "  read floor, kept..."         >&2; session rfloorkept empty "$FILL" "$FILL"    --allowedTools Read
+echo "  read floor + /compact..."    >&2; session rfloorcomp empty "$FILL" "/compact" --allowedTools Read
+echo "  read, kept..."               >&2; session readkept   file  "$READ" "$FILL"    --allowedTools Read
+echo "  read + /compact..."          >&2; session readcomp   file  "$READ" "/compact" --allowedTools Read
+echo "  md floor, kept..."           >&2; session mfloorkept empty "$FILL" "$FILL"
+echo "  md floor + /compact..."      >&2; session mfloorcomp empty "$FILL" "/compact"
+echo "  CLAUDE.md, kept..."          >&2; session mdkept     md    "$FILL" "$FILL"
+echo "  CLAUDE.md + /compact..."     >&2; session mdcomp     md    "$FILL" "/compact"
+
+python3 - "$WORK" <<'PY2'
+import json, sys
+work = sys.argv[1]
+
+def parse(path):
+    calls, last, events, result = [], None, [], None
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return calls, events, result
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        t = d.get("type")
+        if t == "assistant":
+            u = d["message"].get("usage", {})
+            key = (u.get("input_tokens", 0), u.get("cache_creation_input_tokens", 0),
+                   u.get("cache_read_input_tokens", 0))
+            if key != last:
+                last = key
+                calls.append(key)
+        elif t == "system" and d.get("subtype") not in ("init", "status"):
+            events.append(d.get("subtype"))
+        elif t == "result":
+            result = (str(d.get("result") or "")[:60]).replace("\n", " ")
+    return calls, events, result
+
+def prefix(calls):
+    return sum(calls[0]) if calls else 0
+
+TAGS = ("rfloorkept", "rfloorcomp", "readkept", "readcomp",
+        "mfloorkept", "mfloorcomp", "mdkept", "mdcomp")
+label = {"rfloorkept": "read floor, kept",  "rfloorcomp": "read floor + /compact",
+         "readkept":   "read, kept",        "readcomp":   "read + /compact",
+         "mfloorkept": "md floor, kept",    "mfloorcomp": "md floor + /compact",
+         "mdkept":     "CLAUDE.md, kept",   "mdcomp":     "CLAUDE.md + /compact"}
+
+data = {}
+for tag in TAGS:
+    p = {n: parse("%s/%s_t%d.json" % (work, tag, n)) for n in range(1, 9)}
+    data[tag] = {"t3w": sum(c[1] for c in p[3][0]),
+                 "p5": prefix(p[5][0]), "p6": prefix(p[6][0]),
+                 "p7": prefix(p[7][0]), "p8": prefix(p[8][0]),
+                 "t4ev": p[4][1], "t4res": p[4][2], "t4n": len(p[4][0])}
+
+print()
+print("  Eight turns per session, prompt 'Reply with exactly: ok' except turns 3 and 4.")
+print("  No MCP servers.")
+print("  'prefix' = input + cache written + cache read on the first call of the turn.")
+print()
+print("    session                  prefix t5   prefix t6   prefix t7   prefix t8")
+for tag in TAGS:
+    d = data[tag]
+    print("    %-22s %11s %11s %11s %11s" % (label[tag],
+          format(d["p5"], ","), format(d["p6"], ","),
+          format(d["p7"], ","), format(d["p8"], ",")))
+print()
+for tag in ("rfloorcomp", "readcomp", "mfloorcomp", "mdcomp"):
+    d = data[tag]
+    print("  %s: turn 4 made %d API call(s), events %s, said: %r"
+          % (label[tag], d["t4n"], d["t4ev"] or "none", d["t4res"]))
+print()
+print("  Each arm against the floor treated the same way, per call:")
+print("    %-22s %9s %9s %9s %9s" % ("", "t5", "t6", "t7", "t8"))
+for arm, floor in (("readkept", "rfloorkept"), ("readcomp", "rfloorcomp"),
+                   ("mdkept", "mfloorkept"), ("mdcomp", "mfloorcomp")):
+    deltas = [data[arm]["p%d" % n] - data[floor]["p%d" % n] for n in (5, 6, 7, 8)]
+    print("    %-22s %+9s %+9s %+9s %+9s" % (label[arm], *[format(d, ",") for d in deltas]))
+print()
+for f in ("rfloorkept", "rfloorcomp", "mfloorkept", "mfloorcomp"):
+    d = data[f]
+    drift = d["p8"] - d["p5"]
+    if abs(drift) > 600:
+        print("  WARNING: %s moved %+,d between turns 5 and 8. That floor wandered"
+              % (label[f], drift))
+        print("           (the model did something on its own), so the arm measured")
+        print("           against it cannot be read. Run it again.")
+print()
+PY2
