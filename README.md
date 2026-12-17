@@ -558,6 +558,15 @@ file is generated in a temp directory and deleted on exit.
 
 ## md-rent — your CLAUDE.md is read back on every call, and `@import` does not help
 
+**Correction, 17 December 2026 — read `md-trigger` at the bottom before this
+section.** The conclusion survives: a CLAUDE.md is rent, and on a plain session it
+is in the prefix from the first call. The mechanism in this table is not. Every
+script in this repo runs `claude -p --restricted`, and `--restricted` drops the
+project CLAUDE.md entirely. The rows below moved because the model, given a bare
+`ok` and nothing to do, went and read the file itself. That is read-rent wearing
+md-rent's name. The measured number for a loaded CLAUDE.md is +12,367 per call,
+not the +13,310 below.
+
 `read-rent` priced a file you read: 41 KB in the main thread, +13,060 on every
 later call. `md-rent` prices the file nobody chose to read. Claude Code loads
 `CLAUDE.md` before your first word, and it sits in the cached prefix for the
@@ -784,3 +793,98 @@ Sixty-four runs of `claude -p` across eight sessions, plus four compactions. The
 on exit. If turn 4 comes back with an API call and no `compact_boundary`, the
 compaction did not happen and that row cannot be read as compacted — the script
 prints what turn 4 did, so check that line first.
+
+## md-trigger — `--restricted` drops your CLAUDE.md, and that is where my number came from
+
+compact-reach ended on an open question: a 40 KB CLAUDE.md costs +13,320 per call
+when the filler prompt is a bare `ok`, and -2 when every turn is pinned to two
+words. Same file, same directory, same build. Something later in the session was
+pulling it in and I could not say what.
+
+It was not Claude Code. It was the model.
+
+Six pairs. Each pair is one session in a directory holding a 41 KB `CLAUDE.md` and
+one session in a directory holding only the same 1 KB `note.txt`, its floor, run
+with exactly the same flags. Six turns each, and turn 3 is the only turn that
+differs. The first four pairs are pinned to `Reply with exactly: ok`. The fifth is
+the arm compact-reach measured, filler `ok`. The sixth is the pinned idle session
+with `--restricted` taken off.
+
+    CLAUDE.md against the floor treated the same way, per call
+
+    pair                      what turn 3 does                     t1        t6
+    idle                      nothing                              -2        -2
+    read                      reads note.txt                       -2        -3
+    list                      lists the directory                  -2       +20
+    read-only                 reads note.txt, Read is the only     -2        -3
+                              tool the session has
+    loose                     filler is a bare `ok`                -2   +13,172
+    plain, no --restricted    nothing                         +12,367   +12,367
+
+Numbers from the third run. The four restricted pairs held within 45 tokens of
+their floors in all three runs.
+
+Under `--restricted` the CLAUDE.md is not in the prefix at all. Not at turn 1, not
+after a tool call, not after the model has listed the directory and seen the file
+sitting there. Every row holds within 45 tokens of a floor that has no CLAUDE.md.
+
+Take `--restricted` off and it is +12,367 on the first call and on every call
+after: +12,367, +12,367, +12,366 across three runs, and flat across all six turns
+inside each of them. That is the whole answer: a plain session loads it before
+your first word, exactly as the documentation says, and
+`--restricted` — which also ignores your user, project and local settings files —
+drops it with them.
+
+Which leaves the `loose` arm, the one that produced the published number. Here is
+what turn 2 of that session actually did:
+
+    Glob  **/*                 -> note.txt, CLAUDE.md
+    Read  note.txt
+    Read  CLAUDE.md
+
+That turn's last call billed 29,344 input tokens, against 15,766 before the two
+reads, and turn 3 opened at 29,575.
+
+Given a prompt with no task in it, the model went looking for one, found a file
+called CLAUDE.md, and read it. From then on it is in the conversation for the rest
+of the session — which is read-rent, measured two weeks ago, wearing a different name. It
+happened in four of the six `loose` runs and not in the other two, because it
+depends on what the model does with a turn that asks nothing. The plain row varies
+by one token across three runs.
+
+The two numbers are close but not equal: +13,172 when the model reads the file,
++12,367 when the harness loads it. The gap is the Read tool numbering the lines —
+about 330 lines at roughly two tokens each.
+
+### What this costs the rest of the repo
+
+Nothing, except md-rent. `--restricted` has been in every script here since the
+first one, and it is still the right flag: it keeps a stranger's measurement out of
+your settings, your plugins and your MCP servers. But it means no number in this
+repo has ever included a project CLAUDE.md, md-rent's included. md-rent measured a
+model reading a file and called it a load.
+
+If you run `claude -p --restricted` in CI and expect your project's CLAUDE.md to
+apply, it does not. That is worth more than the token count.
+
+### Caveats
+
+- 41 KB of plain prose, 330-odd lines. Your number scales with your file.
+- The `plain` floor on this machine is 42,199 against 15,604 restricted. That gap
+  is my own settings, plugins and skills, so it is not your number; the +12,367 is
+  a delta between two sessions on the same machine, so it is.
+- `claude -p --resume`, not a long interactive session. Same caveat as every other
+  script here.
+- Three runs. The plain row moved by one token between them.
+- Claude Code 2.1.350. The earlier scripts in this repo ran on 2.1.325 to 2.1.341.
+
+### Repeat it
+
+```
+./md-trigger
+```
+
+Seventy-two runs of `claude -p` across twelve sessions. The 41 KB CLAUDE.md and the
+1 KB note.txt are generated in a temp directory and deleted on exit. The `plain`
+pair is the only one that reads your own settings, and it reads them in both halves
+of the pair, so they cancel.

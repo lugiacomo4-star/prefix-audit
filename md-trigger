@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# md-trigger — what pulls CLAUDE.md into the prefix
+#
+# compact-reach left one thing unexplained, and said so. A 40 KB CLAUDE.md sitting
+# in the working directory costs +13,320 input tokens per call when the filler
+# prompt is a bare 'ok' and the session has every tool, and -2 when the same
+# session is pinned to a two-word answer. Same file, same directory, same build.
+#
+# So CLAUDE.md is not in the prompt before your first word. Something the session
+# does later puts it there. This script looks for that something.
+#
+# Five pairs. Each pair is one session in a directory holding the 40 KB CLAUDE.md
+# and one session in a directory holding only note.txt, its floor, run with exactly
+# the same flags. Six turns each, turn 3 is the only turn that differs:
+#   idle   — every tool available, filler turn, the session never acts
+#   read   — every tool available, turn 3 reads note.txt
+#   list   — every tool available, turn 3 lists the directory
+#   readro — only Read allowed,    turn 3 reads note.txt
+#   loose  — every tool available, filler is a bare 'ok' and turn 3 is 'ok' too
+# The first four are pinned to "Reply with exactly: ok" so the model cannot wander.
+# 'loose' is the arm compact-reach measured at +13,320: it is here as the positive
+# control, and its floor is the one that may wander. A sixth pair, 'plain', is the
+# pinned idle session run WITHOUT --restricted, the flag every earlier script in
+# this repo carried.
+#
+#   Usage:  ./md-trigger        (72 runs of claude -p)
+set -euo pipefail
+
+command -v claude  >/dev/null || { echo "claude not found in PATH"  >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 not found in PATH" >&2; exit 1; }
+
+WORK="$(mktemp -d -t md-trigger.XXXXXX)"
+RAW="${MD_TRIGGER_RAW:-}"
+trap 'rm -rf "$WORK"' EXIT
+echo '{"mcpServers": {}}' > "$WORK/mcp.json"
+
+python3 - "$WORK" <<'PY'
+import os, sys
+work = sys.argv[1]
+line = ("shelf {i:04d} holds the stored widget value for the workspace record "
+        "and the identifier is passed through unchanged on every call\n")
+
+def body(target):
+    out, n, i = [], 0, 0
+    while n < target:
+        s = line.format(i=i); out.append(s); n += len(s); i += 1
+    return "".join(out)
+
+# two directories. Both hold the same 1 KB note.txt, so the cost of reading it
+# cancels between an arm and its floor. Only one of them holds the CLAUDE.md.
+for name in ("floor", "md"):
+    os.makedirs(os.path.join(work, name), exist_ok=True)
+    with open(os.path.join(work, name, "note.txt"), "w") as f:
+        f.write(body(1024))
+with open(os.path.join(work, "md", "CLAUDE.md"), "w") as f:
+    f.write("# Project notes\n\n" + body(40 * 1024))
+
+print("  note.txt is %s bytes in both directories, CLAUDE.md is %s bytes" % (
+    format(os.path.getsize(os.path.join(work, "floor", "note.txt")), ","),
+    format(os.path.getsize(os.path.join(work, "md", "CLAUDE.md")), ",")), file=sys.stderr)
+PY
+
+# PLAIN=1 drops --restricted, which is the flag every earlier script in this repo
+# has carried. Everything else is identical.
+run() {  # run <dir> <out.json> <prompt> [flags...]
+  local dir="$1" out="$2" prompt="$3"; shift 3
+  local -a mode
+  if [ "${PLAIN:-0}" = "1" ]; then mode=(--strict-mcp-config --mcp-config "$WORK/mcp.json")
+  else mode=(--restricted --strict-mcp-config --mcp-config "$WORK/mcp.json"); fi
+  ( cd "$dir" && claude -p "$prompt" \
+      --output-format stream-json --verbose \
+      "${mode[@]}" \
+      "$@" < /dev/null > "$out" ) || true
+  [ -n "$RAW" ] && cp "$out" "$RAW/" || true
+}
+
+FILL="Reply with exactly: ok"
+LOOSE="ok"
+READ="Read the file note.txt in this directory, all of it, then reply done."
+LIST="List the files in this directory, then reply done."
+
+session() {  # session <tag> <dir> <filler> <turn-3 prompt> [flags...]
+  local tag="$1" dir="$2" fill="$3" third="$4"; shift 4
+  local sid
+  sid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  run "$WORK/$dir" "$WORK/${tag}_t1.json" "$fill"  --session-id "$sid" "$@"
+  run "$WORK/$dir" "$WORK/${tag}_t2.json" "$fill"  --resume "$sid" "$@"
+  run "$WORK/$dir" "$WORK/${tag}_t3.json" "$third" --resume "$sid" "$@"
+  run "$WORK/$dir" "$WORK/${tag}_t4.json" "$fill"  --resume "$sid" "$@"
+  run "$WORK/$dir" "$WORK/${tag}_t5.json" "$fill"  --resume "$sid" "$@"
+  run "$WORK/$dir" "$WORK/${tag}_t6.json" "$fill"  --resume "$sid" "$@"
+}
+
+echo "claude $(claude --version)" >&2
+echo "  floor, idle..."        >&2; session fidle  floor "$FILL"  "$FILL"
+echo "  CLAUDE.md, idle..."    >&2; session midle  md    "$FILL"  "$FILL"
+echo "  floor, read..."        >&2; session fread  floor "$FILL"  "$READ"
+echo "  CLAUDE.md, read..."    >&2; session mread  md    "$FILL"  "$READ"
+echo "  floor, list..."        >&2; session flist  floor "$FILL"  "$LIST"
+echo "  CLAUDE.md, list..."    >&2; session mlist  md    "$FILL"  "$LIST"
+echo "  floor, read-only..."   >&2; session frdro  floor "$FILL"  "$READ" --allowedTools Read
+echo "  CLAUDE.md, read-only..">&2; session mrdro  md    "$FILL"  "$READ" --allowedTools Read
+echo "  floor, loose..."       >&2; session floos  floor "$LOOSE" "$LOOSE"
+echo "  CLAUDE.md, loose..."   >&2; session mloos  md    "$LOOSE" "$LOOSE"
+echo "  floor, no --restricted..."     >&2; PLAIN=1 session fplai floor "$FILL" "$FILL"
+echo "  CLAUDE.md, no --restricted..." >&2; PLAIN=1 session mplai md    "$FILL" "$FILL"
+
+python3 - "$WORK" <<'PY2'
+import json, sys
+work = sys.argv[1]
+
+def parse(path):
+    calls, last, events, result = [], None, [], None
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return calls, events, result
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        t = d.get("type")
+        if t == "assistant":
+            u = d["message"].get("usage", {})
+            key = (u.get("input_tokens", 0), u.get("cache_creation_input_tokens", 0),
+                   u.get("cache_read_input_tokens", 0))
+            if key != last:
+                last = key
+                calls.append(key)
+        elif t == "system" and d.get("subtype") not in ("init", "status"):
+            events.append(d.get("subtype"))
+        elif t == "result":
+            result = (str(d.get("result") or "")[:60]).replace("\n", " ")
+    return calls, events, result
+
+def prefix(calls):
+    return sum(calls[0]) if calls else 0
+
+TAGS = ("fidle", "midle", "fread", "mread", "flist", "mlist",
+        "frdro", "mrdro", "floos", "mloos", "fplai", "mplai")
+label = {"fidle": "floor, idle",      "midle": "CLAUDE.md, idle",
+         "fread": "floor, read",      "mread": "CLAUDE.md, read",
+         "flist": "floor, list",      "mlist": "CLAUDE.md, list",
+         "frdro": "floor, read-only", "mrdro": "CLAUDE.md, read-only",
+         "floos": "floor, loose",     "mloos": "CLAUDE.md, loose",
+         "fplai": "floor, plain",     "mplai": "CLAUDE.md, plain"}
+
+data = {}
+for tag in TAGS:
+    p = {n: parse("%s/%s_t%d.json" % (work, tag, n)) for n in range(1, 7)}
+    data[tag] = {"p1": prefix(p[1][0]), "p2": prefix(p[2][0]), "p3": prefix(p[3][0]),
+                 "p4": prefix(p[4][0]), "p5": prefix(p[5][0]), "p6": prefix(p[6][0]),
+                 "t3n": len(p[3][0]), "t3res": p[3][2]}
+
+print()
+print("  Six turns per session. Pinned filler 'Reply with exactly: ok' except the")
+print("  'loose' pair, whose every turn is a bare 'ok'.")
+print("  Both directories hold the same 1 KB note.txt. No MCP servers.")
+print("  'prefix' = input + cache written + cache read on the first call of the turn.")
+print()
+print("    session                 prefix t1   prefix t2   prefix t3   prefix t4   prefix t5   prefix t6")
+for tag in TAGS:
+    d = data[tag]
+    print("    %-21s %11s %11s %11s %11s %11s %11s" % (label[tag],
+          *[format(d["p%d" % n], ",") for n in range(1, 7)]))
+print()
+for tag in TAGS:
+    d = data[tag]
+    print("  %s: turn 3 made %d API call(s), said: %r" % (label[tag], d["t3n"], d["t3res"]))
+print()
+print("  CLAUDE.md against the floor treated the same way, per call:")
+print("    %-21s %9s %9s %9s %9s %9s %9s" % ("", "t1", "t2", "t3", "t4", "t5", "t6"))
+for arm, floor in (("midle", "fidle"), ("mread", "fread"), ("mlist", "flist"),
+                   ("mrdro", "frdro"), ("mloos", "floos"), ("mplai", "fplai")):
+    deltas = [data[arm]["p%d" % n] - data[floor]["p%d" % n] for n in range(1, 7)]
+    print("    %-21s %+9s %+9s %+9s %+9s %+9s %+9s" % (label[arm],
+          *[format(x, ",") for x in deltas]))
+print()
+for f in ("fidle", "fread", "flist", "frdro", "floos", "fplai"):
+    d = data[f]
+    drift = d["p6"] - d["p4"]
+    if abs(drift) > 600:
+        print("  WARNING: %s moved %+,d between turns 4 and 6. That floor wandered"
+              % (label[f], drift))
+        print("           (the model did something on its own), so the arm measured")
+        print("           against it cannot be read. Run it again.")
+print()
+PY2
