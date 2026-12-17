@@ -853,8 +853,9 @@ depends on what the model does with a turn that asks nothing. The plain row vari
 by one token across three runs.
 
 The two numbers are close but not equal: +13,172 when the model reads the file,
-+12,367 when the harness loads it. The gap is the Read tool numbering the lines —
-about 330 lines at roughly two tokens each.
++12,367 when the harness loads it. The gap is 805 tokens over about 330 lines: the
+Read tool numbering them. A file you read costs more than the same file loaded for
+you.
 
 ### What this costs the rest of the repo
 
